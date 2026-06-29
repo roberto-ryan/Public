@@ -5,7 +5,7 @@ param(
   [ValidateSet('rose-pine', 'rose-pine-moon', 'rose-pine-dawn', 'rose-pine-contrast', 'dracula', 'nord', 'one-dark', 'tokyo-night', 'gruvbox', 'catppuccin-mocha', 'solarized-dark')]
   [string]$ThemeVariant = 'rose-pine',
   [ValidateSet('minimal', 'classic')]
-  [string]$ThemeStyle = 'classic',
+  [string]$ThemeStyle = 'minimal',
   [switch]$NoUnicode,
   # If provided, this script can download the repo ZIP, extract it, and run Start-vtsTools.ps1 from there.
   [string]$BootstrapFromRepoUrl,
@@ -946,6 +946,121 @@ function Prompt-String([string]$label, [string]$default = '') {
   Read-Host $prompt
 }
 
+function Get-ModelCommandCount([object[]]$groups) {
+  $total = 0
+  foreach ($g in @($groups)) {
+    if ($g -and $g.PSObject.Properties['Commands']) { $total += @($g.Commands).Count }
+  }
+  return $total
+}
+
+function Test-ModelFilterMatch([string]$haystack, [string[]]$terms) {
+  $needles = @($terms | Where-Object { $_ })
+  if ($needles.Count -eq 0) { return $true }
+  $text = if ($haystack) { $haystack.ToLowerInvariant() } else { '' }
+  foreach ($term in $needles) {
+    $needle = "$term".ToLowerInvariant()
+    if (-not $text.Contains($needle)) { return $false }
+  }
+  return $true
+}
+
+function Get-FilteredModel([object[]]$model, [string]$query) {
+  $groups = @($model)
+  if ([string]::IsNullOrWhiteSpace($query)) { return $groups }
+
+  $terms = @(
+    ($query -split '\s+') |
+    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+    ForEach-Object { $_.Trim() }
+  )
+  if ($terms.Count -eq 0) { return $groups }
+
+  $filtered = @()
+  foreach ($g in $groups) {
+    if (-not $g) { continue }
+    $catName = if ($g.PSObject.Properties['Category']) { "$($g.Category)" } else { 'Uncategorized' }
+    $catMatch = Test-ModelFilterMatch -haystack $catName -terms $terms
+    $matches = @()
+
+    foreach ($cmd in @($g.Commands)) {
+      if (-not $cmd) { continue }
+      if ($catMatch) { $matches += $cmd; continue }
+
+      $paramNames = @()
+      if ($cmd.PSObject.Properties['Parameters']) {
+        $paramNames = @(
+          @($cmd.Parameters) |
+          Where-Object { $_ -and $_.PSObject.Properties['Name'] } |
+          ForEach-Object { "$($_.Name)" }
+        )
+      }
+
+      $fields = @(
+        "$($cmd.Name)",
+        "$($cmd.Synopsis)",
+        "$($cmd.Description)",
+        "$($cmd.ScriptPath)",
+        "$($cmd.DisplayPath)",
+        "$($cmd.Invocation)",
+        ($paramNames -join ' ')
+      )
+      $haystack = ($fields | Where-Object { $_ }) -join " `n"
+      if (Test-ModelFilterMatch -haystack $haystack -terms $terms) { $matches += $cmd }
+    }
+
+    if ($matches.Count -gt 0) {
+      $filtered += [pscustomobject]@{
+        Category = $catName
+        Commands = @($matches)
+      }
+    }
+  }
+
+  return $filtered
+}
+
+function Prompt-SearchQuery([string]$current = '') {
+  [Console]::Clear()
+  Write-Host 'Filter commands' -ForegroundColor $script:Theme.Info
+  Write-Host ''
+  Write-Host 'Search is case-insensitive and matches category, command name, synopsis, description, path, invocation, and parameter names.' -ForegroundColor $script:Theme.Subtle
+  if ($current) {
+    Write-Host ("Current filter: {0}" -f $current) -ForegroundColor $script:Theme.Preview
+  }
+  Write-Host 'Leave blank to clear the filter.' -ForegroundColor $script:Theme.Subtle
+  Read-Host 'Filter'
+}
+
+function Show-TUIHelp() {
+  [Console]::Clear()
+  Write-Host 'VTS Tools Browser - Help' -ForegroundColor $script:Theme.Info
+  Write-Host ''
+
+  Write-Host 'Navigation' -ForegroundColor $script:Theme.SectionHdr
+  Write-Host '  Left/Right or Tab/Shift+Tab  Change panes' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  Up/Down                      Move selection or scroll details' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  PageUp/PageDown              Jump by a page in the active pane' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  Home/End                     Jump to first/last item in the active pane' -ForegroundColor $script:Theme.Foreground
+  Write-Host ''
+
+  Write-Host 'Actions' -ForegroundColor $script:Theme.SectionHdr
+  Write-Host '  Enter                        Run the selected command' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  / or F                       Open the filter prompt' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  Backspace or Esc             Clear the active filter' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  ? or F1                      Show this help screen' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  Ctrl+C                       Exit the TUI' -ForegroundColor $script:Theme.Foreground
+  Write-Host ''
+
+  Write-Host 'Filtering tips' -ForegroundColor $script:Theme.SectionHdr
+  Write-Host '  Separate words to narrow results; every word must match somewhere in the command metadata.' -ForegroundColor $script:Theme.Foreground
+  Write-Host '  Matching a category name shows all commands in that category.' -ForegroundColor $script:Theme.Foreground
+  Write-Host ''
+
+  Write-Host 'Press any key to return...' -ForegroundColor $script:Theme.Subtle
+  [void](Read-Key)
+}
+
 function Try-Cast([string]$value, [string]$typeName, [ref]$casted) {
   if ($null -eq $value) { $casted.Value = $null; return $true }
   if ($value -eq '' ) { $casted.Value = $null; return $true }
@@ -1369,6 +1484,7 @@ function Build-Model([string]$functionsPath, [string]$CategoryRoot) {
       Parameters  = $params
       Invocation  = $(if ($ScanSafe) { $f.FullName } else { $fn })
       ScriptPath  = $f.FullName
+      DisplayPath = (Get-RelativePath $scanRoot $f.FullName)
     }
   }
 
@@ -1400,6 +1516,7 @@ function Build-Model([string]$functionsPath, [string]$CategoryRoot) {
       Parameters  = $params
       Invocation  = $f.FullName
       ScriptPath  = $f.FullName
+      DisplayPath = (Get-RelativePath $scanRoot $f.FullName)
     }
   }
 
@@ -1414,6 +1531,7 @@ function Build-Model([string]$functionsPath, [string]$CategoryRoot) {
       Parameters  = $it.Parameters
       Invocation  = $it.Invocation
       ScriptPath  = $it.ScriptPath
+      DisplayPath = $it.DisplayPath
     }
   }
   $groups = $norm | Group-Object Category | Sort-Object Name
@@ -1535,8 +1653,12 @@ function Prompt-And-Run([pscustomobject]$cmdMeta) {
 }
 
 function Run-TUI([object[]]$model) {
-  # Cache model groups once
-  $cats = @($model)
+  $allCats = @($model)
+  $cats = @($allCats)
+  $allCmdCount = Get-ModelCommandCount -groups $allCats
+  $matchCmdCount = $allCmdCount
+  $filterText = ''
+
   $catIdx = 0
   $cmdIdx = 0
   $focus = 'cat' # cat | cmd | detail
@@ -1553,6 +1675,10 @@ function Run-TUI([object[]]$model) {
   $dirtyDetails = $true
   $prevCatIdx = -1
   $prevCmdIdx = -1
+  $prevFocus = $null
+  $prevCatTitle = $null
+  $prevCmdTitle = $null
+  $prevDetTitle = $null
 
   while ($true) {
     $w = [Console]::WindowWidth
@@ -1563,11 +1689,33 @@ function Run-TUI([object[]]$model) {
       $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true
     }
 
-  $header = " VTS Tools Browser "
-    $footer = if ($ThemeStyle -eq 'minimal') {
-      " Left/Right change pane  |  Up/Down select or scroll  |  Enter run  |  Ctrl+C exit "
-    } else {
-      " Left/Right: change pane  |  Up/Down: select or scroll  |  Enter: run  |  Ctrl+C: exit "
+    $catCount = @($cats).Count
+    if ($catCount -eq 0) {
+      $catIdx = 0
+      $selectedCat = $null
+      $cmds = @()
+      $cmdIdx = 0
+    }
+    else {
+      if ($catIdx -ge $catCount) { $catIdx = 0 }
+      if ($catIdx -lt 0) { $catIdx = 0 }
+      $selectedCat = $cats[$catIdx]
+      $cmds = @()
+      if ($selectedCat -and ($selectedCat.PSObject.Properties['Commands'])) { $cmds = @($selectedCat.Commands) }
+      if ($cmds.Count -eq 0) { $cmdIdx = 0 }
+      elseif ($cmdIdx -ge $cmds.Count -or $cmdIdx -lt 0) { $cmdIdx = 0 }
+    }
+    $currentCmdCount = @($cmds).Count
+
+    $header = " VTS Tools Browser | $catCount cats | $matchCmdCount/$allCmdCount cmds"
+    if ($filterText) { $header += " | Filter: $filterText" }
+    $header += ' '
+
+    $footer = if ($filterText) {
+      " / filter | Backspace clear | Tab pane | PgUp/PgDn jump | ? help | Enter run | Ctrl+C exit "
+    }
+    else {
+      " / filter | Tab pane | PgUp/PgDn jump | ? help | Enter run | Ctrl+C exit "
     }
 
     # Layout
@@ -1576,67 +1724,50 @@ function Run-TUI([object[]]$model) {
     $leftW = [Math]::Max(18, [Math]::Min(30, [int]($w * 0.22)))
     $midW = [Math]::Max(24, [Math]::Min(42, [int]($w * 0.28)))
     $rightW = $w - $leftW - $midW - 4
+    if ($rightW -lt 20) { $rightW = 20 }
 
-  if ($needFull) {
+    if ($needFull) {
       [Console]::Clear()
-      # Header and footer
       $hdrBg = $(if ($ThemeStyle -eq 'minimal') { $script:Theme.Background } else { $script:Theme.HeaderBg })
       $hdrFg = $(if ($ThemeStyle -eq 'minimal') { $script:Theme.Subtle } else { $script:Theme.HeaderFg })
       $ftrBg = $(if ($ThemeStyle -eq 'minimal') { $script:Theme.Background } else { $script:Theme.FooterBg })
       $ftrFg = $(if ($ThemeStyle -eq 'minimal') { $script:Theme.Subtle } else { $script:Theme.FooterFg })
-  Draw-Line 0 0 $w ($hdrBg) ' '
-  # Center header
-  $hpad = [Math]::Max(0, [int](($w - $header.Length) / 2))
-  Write-At 0 $hpad (TruncatePad $header ($w - $hpad)) ($hdrFg) $hdrBg -NoNewline
+      Draw-Line 0 0 $w ($hdrBg) ' '
+      $hpad = [Math]::Max(0, [int](($w - $header.Length) / 2))
+      Write-At 0 $hpad (TruncatePad $header ($w - $hpad)) ($hdrFg) $hdrBg -NoNewline
       Draw-Line ($h - 1) 0 $w ($ftrBg) ' '
-  # Center footer
-  $fpad = [Math]::Max(0, [int](($w - $footer.Length) / 2))
-  Write-At ($h - 1) $fpad (TruncatePad $footer ($w - $fpad)) ($ftrFg) $ftrBg -NoNewline
-  # Frames drawn below based on active focus color
-      # Fill pane backgrounds
+      $fpad = [Math]::Max(0, [int](($w - $footer.Length) / 2))
+      Write-At ($h - 1) $fpad (TruncatePad $footer ($w - $fpad)) ($ftrFg) $ftrBg -NoNewline
       Fill-Rect ($paneTop + 1) 1 ($paneHeight - 2) ($leftW - 2) $script:Theme.Background
       Fill-Rect ($paneTop + 1) ($leftW + 2) ($paneHeight - 2) ($midW - 2) $script:Theme.Background
       Fill-Rect ($paneTop + 1) ($leftW + $midW + 3) ($paneHeight - 2) ($rightW - 2) $script:Theme.Background
-      # Minimal style: draw subtle vertical separators so panes are visually divided
       if ($ThemeStyle -eq 'minimal') {
-        $sepChar = if ($NoUnicode) { '|' } else { "$([char]0x2502)" } # '│'
+        $sepChar = if ($NoUnicode) { '|' } else { "$([char]0x2502)" }
         Draw-VertLine ($paneTop + 1) ($leftW - 1) ($paneHeight - 2) ($script:Theme.Border) $sepChar
         Draw-VertLine ($paneTop + 1) ($leftW + $midW) ($paneHeight - 2) ($script:Theme.Border) $sepChar
       }
     }
 
-    # Draw frames (or redraw when focus changes)
-    if (-not (Get-Variable -Name prevFocus -Scope Script -EA SilentlyContinue)) { $script:prevFocus = $null }
-    $framesDirty = $needFull -or ($script:prevFocus -ne $focus)
+    $catTitle = "Categories ($catCount)"
+    $cmdTitle = "Commands ($currentCmdCount)"
+    $detTitle = 'Details'
+    $framesDirty = $needFull -or ($prevFocus -ne $focus) -or ($prevCatTitle -ne $catTitle) -or ($prevCmdTitle -ne $cmdTitle) -or ($prevDetTitle -ne $detTitle)
     if ($framesDirty) {
-      $script:prevFocus = $focus
+      $prevFocus = $focus
+      $prevCatTitle = $catTitle
+      $prevCmdTitle = $cmdTitle
+      $prevDetTitle = $detTitle
       $colCat = if ($focus -eq 'cat') { $script:Theme.Accent } else { $script:Theme.Border }
       $colCmd = if ($focus -eq 'cmd') { $script:Theme.Accent } else { $script:Theme.Border }
       $colDet = if ($focus -eq 'detail') { $script:Theme.Accent } else { $script:Theme.Border }
-      Box $paneTop 0 $paneHeight $leftW "Categories" $colCat
-      Box $paneTop ($leftW + 1) $paneHeight $midW "Commands" $colCmd
-      Box $paneTop ($leftW + $midW + 2) $paneHeight $rightW "Details" $colDet
+      Box $paneTop 0 $paneHeight $leftW $catTitle $colCat
+      Box $paneTop ($leftW + 1) $paneHeight $midW $cmdTitle $colCmd
+      Box $paneTop ($leftW + $midW + 2) $paneHeight $rightW $detTitle $colDet
     }
 
-    if (-not $cats) {
-      Write-At ([int]($paneTop + 2)) 2 "No commands found." ($script:Theme.Warn) $script:Theme.Background
-      Write-At ($h - 2) 2 "Press any key to refresh." ($script:Theme.Subtle) $script:Theme.Background
-      [void](Read-Key)
-      $needFull = $true; $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true
-      continue
-    }
-
-    if ($catIdx -ge $cats.Count) { $catIdx = 0 }
-    $selectedCat = $cats[$catIdx]
-    $cmds = @()
-    if ($selectedCat -and ($selectedCat.PSObject.Properties['Commands'])) { $cmds = @($selectedCat.Commands) }
-    if ($cmdIdx -ge $cmds.Count) { $cmdIdx = 0 }
-
-    # Determine dirty by selection change
     if ($prevCatIdx -ne $catIdx) { $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true; $scrollDetail = 0; $prevCatIdx = $catIdx }
     if ($prevCmdIdx -ne $cmdIdx) { $dirtyCmds = $true; $dirtyDetails = $true; $scrollDetail = 0; $prevCmdIdx = $cmdIdx }
 
-    # Render categories when dirty
     if ($dirtyCats -or $needFull) {
       $listTop = $paneTop + 1
       $listHeight = $paneHeight - 2
@@ -1658,10 +1789,11 @@ function Run-TUI([object[]]$model) {
         }
         $isSel = ($idx -eq $catIdx)
         if ($isSel -and $focus -eq 'cat') { $fg = $script:Theme.CatSelFg; $bg = $script:Theme.CatSelBg }
+        elseif ($isSel) { $fg = $script:Theme.Accent; $bg = $script:Theme.Background }
         else { $fg = $(if ($ThemeStyle -eq 'minimal') { $script:Theme.Subtle } else { $script:Theme.Foreground }); $bg = $script:Theme.Background }
         [Console]::SetCursorPosition(1, $y); [Console]::ForegroundColor = $fg; [Console]::BackgroundColor = $bg; [Console]::Write($line); [Console]::ResetColor()
       }
-      # Draw scroll indicators (far-right column) when overflow exists
+
       $xIndCat = ($leftW - 2)
       if ($scrollCat -gt 0 -and $cats.Count -gt 0) {
         $idxTop = $scrollCat
@@ -1670,7 +1802,7 @@ function Run-TUI([object[]]$model) {
         [Console]::SetCursorPosition($xIndCat, $listTop)
         [Console]::BackgroundColor = $bgTop; [Console]::ForegroundColor = $script:Theme.Accent; [Console]::Write($script:Symbols.Up); [Console]::ResetColor()
       }
-      if ( ($scrollCat + $listHeight) -lt $cats.Count ) {
+      if (($scrollCat + $listHeight) -lt $cats.Count) {
         $idxBot = [Math]::Min($cats.Count - 1, $scrollCat + $listHeight - 1)
         $isSelBot = ($idxBot -eq $catIdx -and $focus -eq 'cat')
         $bgBot = if ($isSelBot) { $script:Theme.CatSelBg } else { $script:Theme.Background }
@@ -1680,7 +1812,6 @@ function Run-TUI([object[]]$model) {
       $dirtyCats = $false
     }
 
-    # Render commands when dirty
     if ($dirtyCmds -or $needFull) {
       $cmdTop = $paneTop + 1
       $cmdHeight = $paneHeight - 2
@@ -1699,10 +1830,11 @@ function Run-TUI([object[]]$model) {
         }
         $isSel = ($idx -eq $cmdIdx)
         if ($isSel -and $focus -eq 'cmd') { $fg = $script:Theme.CmdSelFg; $bg = $script:Theme.CmdSelBg }
+        elseif ($isSel) { $fg = $script:Theme.Accent; $bg = $script:Theme.Background }
         else { $fg = $(if ($ThemeStyle -eq 'minimal') { $script:Theme.Subtle } else { $script:Theme.Foreground }); $bg = $script:Theme.Background }
         [Console]::SetCursorPosition($leftW + 2, $y); [Console]::ForegroundColor = $fg; [Console]::BackgroundColor = $bg; [Console]::Write($line); [Console]::ResetColor()
       }
-      # Draw scroll indicators (far-right column) when overflow exists
+
       $xIndCmd = ($leftW + $midW - 1)
       if ($scrollCmd -gt 0 -and $cmds.Count -gt 0) {
         $idxTop = $scrollCmd
@@ -1711,7 +1843,7 @@ function Run-TUI([object[]]$model) {
         [Console]::SetCursorPosition($xIndCmd, $cmdTop)
         [Console]::BackgroundColor = $bgTop; [Console]::ForegroundColor = $script:Theme.Accent; [Console]::Write($script:Symbols.Up); [Console]::ResetColor()
       }
-      if ( ($scrollCmd + $cmdHeight) -lt $cmds.Count ) {
+      if (($scrollCmd + $cmdHeight) -lt $cmds.Count) {
         $idxBot = [Math]::Min($cmds.Count - 1, $scrollCmd + $cmdHeight - 1)
         $isSelBot = ($idxBot -eq $cmdIdx -and $focus -eq 'cmd')
         $bgBot = if ($isSelBot) { $script:Theme.CmdSelBg } else { $script:Theme.Background }
@@ -1721,13 +1853,11 @@ function Run-TUI([object[]]$model) {
       $dirtyCmds = $false
     }
 
-    # Render details when dirty
     if ($dirtyDetails -or $needFull) {
       $detail = if ($cmds.Count) { $cmds[$cmdIdx] } else { $null }
       $dTop = $paneTop + 1
       $dHeight = $paneHeight - 2
-      $wrapWidth = $rightW - 3
-      # Clear details area with themed background
+      $wrapWidth = [Math]::Max(8, $rightW - 3)
       for ($yy = 0; $yy -lt $dHeight; $yy++) {
         [Console]::SetCursorPosition($leftW + $midW + 3, $dTop + $yy)
         [Console]::BackgroundColor = $script:Theme.Background
@@ -1737,22 +1867,36 @@ function Run-TUI([object[]]$model) {
       $lineY = $dTop
       if ($detail) {
         $lines = @()
-        # Header
         $lines += "Name: $($detail.Name)"
         $lines += "Category: $($detail.Category)"
-        # Synopsis
+
+        $detailPath = $null
+        if ($detail.PSObject.Properties['DisplayPath'] -and $detail.DisplayPath) { $detailPath = "$($detail.DisplayPath)" }
+        elseif ($detail.PSObject.Properties['ScriptPath'] -and $detail.ScriptPath) { $detailPath = "$($detail.ScriptPath)" }
+        if ($detailPath) {
+          $lines += ''
+          $lines += 'Path:'
+          $lines += @(Wrap-LineLiteral $detailPath $wrapWidth)
+        }
+
+        $invokeText = if ($detail.PSObject.Properties['Invocation'] -and $detail.Invocation) { "$($detail.Invocation)" } else { "$($detail.Name)" }
+        if ($invokeText) {
+          $lines += ''
+          $lines += 'Run:'
+          $lines += @(Wrap-LineLiteral $invokeText $wrapWidth)
+        }
+
         if ($detail.Synopsis) {
           $lines += ''
           $lines += 'Synopsis:'
           $lines += @(Wrap-Block $detail.Synopsis $wrapWidth)
         }
-        # Description
         if ($detail.Description) {
           $lines += ''
           $lines += 'Description:'
           $lines += @(Wrap-Block $detail.Description $wrapWidth)
         }
-        # Parameters
+
         $paramList = @($detail.Parameters)
         if ($paramList.Count) {
           $lines += ''
@@ -1763,7 +1907,7 @@ function Run-TUI([object[]]$model) {
             $lines += @(Wrap-Bullet $pline $wrapWidth ' ' '   ')
           }
         }
-        # Examples
+
         $exList = @($detail.Examples)
         if ($exList.Count) {
           $lines += ''
@@ -1771,7 +1915,6 @@ function Run-TUI([object[]]$model) {
           $firstEx = $true
           foreach ($ex in $exList | Select-Object -First 3) {
             if (-not $firstEx) {
-              # Ensure exactly one blank line between examples: trim trailing blanks, then add one
               while ($lines.Count -gt 0 -and $lines[-1] -eq '') { $lines = $lines[0..($lines.Count - 2)] }
               $lines += ''
             }
@@ -1779,34 +1922,29 @@ function Run-TUI([object[]]$model) {
             $exText = ("$ex" -replace "\r\n", "`n") -replace "\r", "`n"
             $exLines = @($exText -split "`n")
             $isFirstLine = $true
-      foreach ($el in $exLines) {
-              # Keep empty lines inside example
+            foreach ($el in $exLines) {
               if ($el -eq $null -or $el.Length -eq 0) { $lines += ''; continue }
               $t = $el.TrimEnd()
               if ($isFirstLine) {
-                # Command line: bullet and wrap nicely
                 $lines += @(Wrap-Bullet ("$($script:Symbols.Bullet)$t") $wrapWidth ' ' '   ')
                 $isFirstLine = $false
-        # Add an extra blank line between the command and its output
-        $lines += ''
+                $lines += ''
               }
               else {
-                # Output line(s): preserve spacing and wrap hard at width with slight indent
                 $lit = "  $t"
                 $lines += @(Wrap-LineLiteral $lit $wrapWidth)
               }
             }
           }
         }
-        # Update cached lines and clamp scroll
+
         $detailLines = @($lines)
         $maxScroll = [Math]::Max(0, $detailLines.Count - $dHeight)
         if ($scrollDetail -gt $maxScroll) { $scrollDetail = $maxScroll }
         if ($scrollDetail -lt 0) { $scrollDetail = 0 }
 
-        # Render a visible slice with section highlighting
         $rendered = 0
-        $headings = @('Synopsis:', 'Description:', 'Parameters:', 'Examples:')
+        $headings = @('Path:', 'Run:', 'Synopsis:', 'Description:', 'Parameters:', 'Examples:')
         for ($i = $scrollDetail; $i -lt $detailLines.Count -and $rendered -lt $dHeight; $i++) {
           $l = $detailLines[$i]
           $xBase = ($leftW + $midW + 3)
@@ -1833,27 +1971,69 @@ function Run-TUI([object[]]$model) {
           $lineY++
           $rendered++
         }
-        # Draw scroll indicators at far-right column if overflow
+
         $xInd = ($leftW + $midW + 3) + ($wrapWidth - 1)
         if ($scrollDetail -gt 0) {
-          # Up indicator at first visible line
           Write-At $dTop $xInd $script:Symbols.Up ($script:Theme.Accent) $script:Theme.Background
         }
         if (($scrollDetail + $dHeight) -lt $detailLines.Count) {
-          # Down indicator at last visible line
           Write-At ($dTop + $dHeight - 1) $xInd $script:Symbols.Down ($script:Theme.Accent) $script:Theme.Background
         }
       }
+      elseif ($filterText) {
+        Write-At $dTop ($leftW + $midW + 3) (TruncatePad ("No matches for filter: $filterText") $wrapWidth) ($script:Theme.Warn) $script:Theme.Background
+        Write-At ($dTop + 2) ($leftW + $midW + 3) (TruncatePad 'Press / to change the filter, Backspace or Esc to clear it.' $wrapWidth) ($script:Theme.Subtle) $script:Theme.Background
+      }
       else {
-        Write-At $dTop ($leftW + $midW + 3) "No commands in this category." ($script:Theme.Warn) $script:Theme.Background
+        Write-At $dTop ($leftW + $midW + 3) (TruncatePad 'No commands in this category.' $wrapWidth) ($script:Theme.Warn) $script:Theme.Background
       }
       $dirtyDetails = $false
     }
 
     $needFull = $false
 
-    # Key handling
     $k = Read-Key
+    $char = ''
+    try { $char = [string]$k.KeyChar } catch { $char = '' }
+
+    if ($char -eq '/' -or $char -match '^[fF]$') {
+      $preferredCategory = if ($cats.Count -gt 0 -and $catIdx -lt $cats.Count) { "$($cats[$catIdx].Category)" } else { $null }
+      $preferredCommand = $null
+      if ($cats.Count -gt 0 -and $catIdx -lt $cats.Count) {
+        $curCmds = @($cats[$catIdx].Commands)
+        if ($curCmds.Count -gt 0 -and $cmdIdx -lt $curCmds.Count) { $preferredCommand = "$($curCmds[$cmdIdx].Name)" }
+      }
+      $newFilter = Prompt-SearchQuery -current $filterText
+      $filterText = if ([string]::IsNullOrWhiteSpace($newFilter)) { '' } else { $newFilter.Trim() }
+      $cats = @(Get-FilteredModel -model $allCats -query $filterText)
+      $matchCmdCount = Get-ModelCommandCount -groups $cats
+      $catIdx = 0; $cmdIdx = 0
+      if ($preferredCategory) {
+        for ($i = 0; $i -lt $cats.Count; $i++) {
+          if ("$($cats[$i].Category)" -eq $preferredCategory) { $catIdx = $i; break }
+        }
+      }
+      if ($cats.Count -gt 0) {
+        $curCmds = @($cats[$catIdx].Commands)
+        if ($preferredCommand) {
+          for ($i = 0; $i -lt $curCmds.Count; $i++) {
+            if ("$($curCmds[$i].Name)" -eq $preferredCommand) { $cmdIdx = $i; break }
+          }
+        }
+      }
+      $scrollCat = 0; $scrollCmd = 0; $scrollDetail = 0; $detailLines = @()
+      $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true; $needFull = $true
+      $prevCatIdx = -1; $prevCmdIdx = -1; $prevFocus = $null
+      continue
+    }
+
+    if ($char -eq '?' -or $k.Key -eq 'F1') {
+      Show-TUIHelp
+      $needFull = $true; $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true
+      $prevFocus = $null
+      continue
+    }
+
     switch ($k.Key) {
       'Enter' {
         $detail = $null
@@ -1862,6 +2042,20 @@ function Run-TUI([object[]]$model) {
         if ($cmds.Count) { $detail = $cmds[$cmdIdx] }
         if ($detail) { Prompt-And-Run $detail }
         $needFull = $true; $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true
+      }
+      'Tab' {
+        $hasShift = (($k.Modifiers -band [ConsoleModifiers]::Shift) -eq [ConsoleModifiers]::Shift)
+        if ($hasShift) {
+          if ($focus -eq 'cmd') { $focus = 'cat' }
+          elseif ($focus -eq 'detail') { $focus = 'cmd' }
+          else { $focus = 'detail' }
+        }
+        else {
+          if ($focus -eq 'cat') { $focus = 'cmd' }
+          elseif ($focus -eq 'cmd') { $focus = 'detail' }
+          else { $focus = 'cat' }
+        }
+        $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true
       }
       'UpArrow' {
         switch ($focus) {
@@ -1881,6 +2075,126 @@ function Run-TUI([object[]]$model) {
           }
         }
       }
+      'PageUp' {
+        switch ($focus) {
+          'cat' {
+            $jump = [Math]::Max(1, $paneHeight - 3)
+            if ($catIdx -gt 0) { $catIdx = [Math]::Max(0, $catIdx - $jump); $cmdIdx = 0 }
+          }
+          'cmd' {
+            $jump = [Math]::Max(1, $paneHeight - 3)
+            if ($cmdIdx -gt 0) { $cmdIdx = [Math]::Max(0, $cmdIdx - $jump) }
+          }
+          'detail' {
+            $jump = [Math]::Max(1, $paneHeight - 3)
+            if ($scrollDetail -gt 0) { $scrollDetail = [Math]::Max(0, $scrollDetail - $jump); $dirtyDetails = $true }
+          }
+        }
+      }
+      'PageDown' {
+        switch ($focus) {
+          'cat' {
+            $jump = [Math]::Max(1, $paneHeight - 3)
+            if ($catIdx -lt ($cats.Count - 1)) { $catIdx = [Math]::Min($cats.Count - 1, $catIdx + $jump); $cmdIdx = 0 }
+          }
+          'cmd' {
+            $jump = [Math]::Max(1, $paneHeight - 3)
+            if ($cmdIdx -lt ($cmds.Count - 1)) { $cmdIdx = [Math]::Min($cmds.Count - 1, $cmdIdx + $jump) }
+          }
+          'detail' {
+            $jump = [Math]::Max(1, $paneHeight - 3)
+            $dHeight = $paneHeight - 2
+            $maxScroll = [Math]::Max(0, @($detailLines).Count - $dHeight)
+            if ($scrollDetail -lt $maxScroll) { $scrollDetail = [Math]::Min($maxScroll, $scrollDetail + $jump); $dirtyDetails = $true }
+          }
+        }
+      }
+      'Home' {
+        switch ($focus) {
+          'cat' { if ($cats.Count -gt 0) { $catIdx = 0; $cmdIdx = 0 } }
+          'cmd' { if ($cmds.Count -gt 0) { $cmdIdx = 0 } }
+          'detail' { if ($scrollDetail -ne 0) { $scrollDetail = 0; $dirtyDetails = $true } }
+        }
+      }
+      'End' {
+        switch ($focus) {
+          'cat' { if ($cats.Count -gt 0) { $catIdx = $cats.Count - 1; $cmdIdx = 0 } }
+          'cmd' { if ($cmds.Count -gt 0) { $cmdIdx = $cmds.Count - 1 } }
+          'detail' {
+            $dHeight = $paneHeight - 2
+            $maxScroll = [Math]::Max(0, @($detailLines).Count - $dHeight)
+            if ($scrollDetail -ne $maxScroll) { $scrollDetail = $maxScroll; $dirtyDetails = $true }
+          }
+        }
+      }
+      'Backspace' {
+        if ($filterText) {
+          $preferredCategory = if ($cats.Count -gt 0 -and $catIdx -lt $cats.Count) { "$($cats[$catIdx].Category)" } else { $null }
+          $preferredCommand = $null
+          if ($cats.Count -gt 0 -and $catIdx -lt $cats.Count) {
+            $curCmds = @($cats[$catIdx].Commands)
+            if ($curCmds.Count -gt 0 -and $cmdIdx -lt $curCmds.Count) { $preferredCommand = "$($curCmds[$cmdIdx].Name)" }
+          }
+          $filterText = ''
+          $cats = @(Get-FilteredModel -model $allCats -query $filterText)
+          $matchCmdCount = Get-ModelCommandCount -groups $cats
+          $catIdx = 0; $cmdIdx = 0
+          if ($preferredCategory) {
+            for ($i = 0; $i -lt $cats.Count; $i++) {
+              if ("$($cats[$i].Category)" -eq $preferredCategory) { $catIdx = $i; break }
+            }
+          }
+          if ($cats.Count -gt 0) {
+            $curCmds = @($cats[$catIdx].Commands)
+            if ($preferredCommand) {
+              for ($i = 0; $i -lt $curCmds.Count; $i++) {
+                if ("$($curCmds[$i].Name)" -eq $preferredCommand) { $cmdIdx = $i; break }
+              }
+            }
+          }
+          $scrollCat = 0; $scrollCmd = 0; $scrollDetail = 0; $detailLines = @()
+          $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true; $needFull = $true
+          $prevCatIdx = -1; $prevCmdIdx = -1; $prevFocus = $null
+        }
+      }
+      'Escape' {
+        if ($filterText) {
+          $preferredCategory = if ($cats.Count -gt 0 -and $catIdx -lt $cats.Count) { "$($cats[$catIdx].Category)" } else { $null }
+          $preferredCommand = $null
+          if ($cats.Count -gt 0 -and $catIdx -lt $cats.Count) {
+            $curCmds = @($cats[$catIdx].Commands)
+            if ($curCmds.Count -gt 0 -and $cmdIdx -lt $curCmds.Count) { $preferredCommand = "$($curCmds[$cmdIdx].Name)" }
+          }
+          $filterText = ''
+          $cats = @(Get-FilteredModel -model $allCats -query $filterText)
+          $matchCmdCount = Get-ModelCommandCount -groups $cats
+          $catIdx = 0; $cmdIdx = 0
+          if ($preferredCategory) {
+            for ($i = 0; $i -lt $cats.Count; $i++) {
+              if ("$($cats[$i].Category)" -eq $preferredCategory) { $catIdx = $i; break }
+            }
+          }
+          if ($cats.Count -gt 0) {
+            $curCmds = @($cats[$catIdx].Commands)
+            if ($preferredCommand) {
+              for ($i = 0; $i -lt $curCmds.Count; $i++) {
+                if ("$($curCmds[$i].Name)" -eq $preferredCommand) { $cmdIdx = $i; break }
+              }
+            }
+          }
+          $scrollCat = 0; $scrollCmd = 0; $scrollDetail = 0; $detailLines = @()
+          $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true; $needFull = $true
+          $prevCatIdx = -1; $prevCmdIdx = -1; $prevFocus = $null
+        }
+        elseif ($focus -eq 'detail') {
+          $focus = 'cmd'
+          $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true
+        }
+        elseif ($focus -eq 'cmd') {
+          $focus = 'cat'
+          $dirtyCats = $true; $dirtyCmds = $true; $dirtyDetails = $true
+        }
+      }
       'LeftArrow' {
         if ($focus -eq 'cmd') { $focus = 'cat' }
         elseif ($focus -eq 'detail') { $focus = 'cmd' }
@@ -1896,10 +2210,16 @@ function Run-TUI([object[]]$model) {
   }
 }
 
+
 try {
-  Write-Verbose "Starting Ensure-Console"
-  Ensure-Console
-  Write-Verbose "Ensure-Console OK"
+  if (-not $ValidateOnly) {
+    Write-Verbose "Starting Ensure-Console"
+    Ensure-Console
+    Write-Verbose "Ensure-Console OK"
+  }
+  else {
+    Write-Verbose "ValidateOnly mode: skipping Ensure-Console"
+  }
   # Normalize/resolve FunctionsPath if empty or invalid
   if (-not $FunctionsPath -or [string]::IsNullOrWhiteSpace($FunctionsPath)) {
     $FunctionsPath = Resolve-FunctionsPath -inputPath $FunctionsPath
@@ -1964,3 +2284,5 @@ catch {
   }
   exit 1
 }
+
+
